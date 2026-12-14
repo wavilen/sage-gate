@@ -23,8 +23,20 @@ no model server.
   `memory_summary.md`, `raw_memories.md` under `~/.omp/agent/memories`; any
   `AGENTS.md`; `~/.omp/agent/extensions/*.ts`; everything under
   `~/.omp/tools/sage-gate/`.
-- **Gated tools.** `edit` and `write` only. Bash redirections are not gated
-  here (kev-gate / outside-cwd-gate screen bash).
+- **Gated tools.** `edit`, `write`, and `bash`. Bash targets are parsed
+  best-effort — redirects `>`/`>>` and `cp`/`mv`/`tee`/`rm`/`touch`/`truncate`/
+  `dd of=` destinations; variables, subshells, `sed -i` and `sudo` prefixes can
+  evade the parse. `edit`/`write` use exact path extraction.
+- **User ruling (interactive).** A receiptless target with a UI present offers
+  the user a direct ruling (`ctx.ui.confirm`); "yes" bypasses the receipt for
+  that call. Applies to every protected artifact, not just `AGENTS.md`.
+- **Headless.** No UI (e.g. nested `omp -p`) → a receiptless target is blocked;
+  there is no user to rule, so the receipt is required.
+- **Companion detection.** At `session_start` sage-gate checks whether
+  `kev-gate.ts` is installed. omp routes every `tool_call` through all loaded
+  gates, so with both present a bash call is judged by kev-gate (danger) and
+  sage-gate (artifact) independently; sage-gate never delegates, so it works
+  standalone (kev-gate alone or sage-gate alone).
 - **Fail-open.** A bug inside the gate returns allow rather than blocking.
 
 ### Gate mechanics
@@ -32,11 +44,15 @@ no model server.
 ```mermaid
 flowchart TD
     subgraph EXT["sage-gate.ts — tool_call hook"]
-        EC["edit / write call"] --> PROT{"target protected?"}
+        EC["edit / write / bash call"] --> PROT{"target protected?"}
         PROT -- "no" --> ALLOW0["ALLOW — passthrough"]
         PROT -- "yes" --> REC{"fresh receipt for path?"}
-        REC -- "no" --> BLOCK["BLOCK — sage-gate (arXiv 2609.36043)"]
         REC -- "yes" --> UNLINK["unlink receipt + ALLOW (single use)"]
+        REC -- "no" --> UI{"UI present?"}
+        UI -- "yes" --> RULE["ctx.ui.confirm — user ruling"]
+        RULE -- "yes" --> ALLOW1["ALLOW (bypass)"]
+        RULE -- "no" --> BLOCK["BLOCK — sage-gate"]
+        UI -- "no (headless)" --> BLOCK
     end
     subgraph CLI["sage_gate.py — acceptance test"]
         LED["ledger w / l / nS"] --> TEST{"Δλ>0 ∧ pλ<α ∧ ρ≤τ?"}

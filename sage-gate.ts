@@ -1,12 +1,31 @@
 /**
  * sage-gate — an OMP extension enforcing the SAGE acceptance gate
- * (arXiv 2609.36043) on edits to persistent self-evolving artifacts.
+ * (arXiv 2609.36043) on writes to persistent self-evolving artifacts.
  *
- * edit/write calls whose target is a protected artifact are blocked unless a
- * fresh single-use receipt exists from the CLI gate:
+ * Gated tools: edit, write, and bash. A call whose target(s) resolve to a
+ * protected artifact is allowed only when a fresh single-use receipt exists
+ * from the CLI gate:
  *   python3 ~/.omp/tools/sage-gate/sage_gate.py --wins W --losses L --solved N --target <abs-path>
  * ACCEPT writes out/receipt-*.json (path-keyed, 15 min TTL); this extension
  * consumes it (unlink) and allows exactly that path once.
+ *
+ * When a target lacks a receipt:
+ *   - interactive (UI present): the user is offered a direct ruling
+ *     (ctx.ui.confirm); a "yes" bypasses the receipt for that call.
+ *   - headless (no UI): blocked — a receipt is required (no user to rule).
+ *
+ * bash targets are parsed best-effort: redirect destinations (>, >>) plus
+ * cp/mv/tee/rm/touch/truncate/dd of= destinations. This is not a shell
+ * parser — variables, subshells, sed -i and sudo prefixes can evade it (the
+ * same class of gap kev-gate has on arbitrary shell). edit/write use exact
+ * path extraction.
+ *
+ * Companion-gate detection: at session_start sage-gate checks whether
+ * kev-gate.ts is installed. omp routes every tool_call through all loaded
+ * gates, so with both present a bash call is judged by kev-gate (danger) and
+ * sage-gate (artifact) independently; the detection lets sage-gate report the
+ * routing and know danger-gating is active. sage-gate never delegates — it
+ * self-gates, so it works with or without kev-gate (single-plugin installs).
  *
  * Protected: under ~/.omp/agent/memories, the files SKILL.md, MEMORY.md,
  * memory_summary.md, raw_memories.md; any AGENTS.md; under
@@ -17,13 +36,10 @@
  * omp session start.
  */
 
-import { readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-
-/** Tools this gate intercepts (artifact writers only). */
-const GATED_TOOLS: Record<string, true> = { edit: true, write: true };
 
 /** Memory artifact filenames gated under the memories tree. */
 const MEMORY_BASENAMES: Record<string, true> = {
@@ -39,9 +55,25 @@ const RECEIPT_TTL_S = 900;
 const SKIP_SCHEME =
   /^(skill|memory|artifact|local|mcp|issue|pr|omp|history|http|https|ssh|sftp|ws|wss|ftp|s3|gs|gcs|azure|abfs):\/\//i;
 
+/** bash subcommands whose destination token(s) are treated as writes (best-effort). */
+const BASH_WRITE_CMDS: Record<string, true> = {
+  cp: true,
+  mv: true,
+  tee: true,
+  rm: true,
+  touch: true,
+  truncate: true,
+  dd: true,
+};
+
 /** Minimal slice of the handler context the gate reads. */
 interface GateCtx {
   cwd?: string;
+  hasUI?: boolean;
+  ui?: {
+    confirm?: (message: string) => Promise<unknown>;
+    notify?: (message: string, level?: string) => void;
+  };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -86,6 +118,52 @@ export function extractCandidatePaths(input: unknown): string[] {
   return out;
 }
 
+/**
+ * Best-effort write targets from a bash command: redirect destinations
+ * (>, >>) and cp/mv/tee/rm/touch/truncate/dd of= destinations. For mv both
+ * source and destination are emitted (mv removes the source); for cp only the
+ * destination (the source is read, not modified). Not a shell parser:
+ * variables, subshells, sed -i and sudo prefixes can evade it.
+ */
+export function extractBashArtifactTargets(command: string): string[] {
+  const out: string[] = [];
+  const push = (p: unknown): void => {
+    if (typeof p === "string") {
+      const t = p.trim();
+      if (t) out.push(t);
+    }
+  };
+  // Redirect destinations. `>&n`/`2>&1` are skipped (the path class rejects
+  // `&`); `2>file` still captures — that is a real write.
+  const redir = />>?\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&<>()]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = redir.exec(command)) !== null) push(m[1] ?? m[2] ?? m[3]);
+  // Write-command destinations, per segment split on ; | && ||.
+  for (const seg of command.split(/[;|]+|&&|\|\|/)) {
+    const toks = seg.trim().split(/\s+/).filter(Boolean);
+    if (!toks.length) continue;
+    const cmd = basename(toks[0]);
+    if (!(cmd in BASH_WRITE_CMDS)) continue;
+    const args = toks.slice(1);
+    if (cmd === "dd") {
+      for (const t of args) {
+        const mm = /^of="?([^"\s]+)"?$/.exec(t);
+        if (mm) push(mm[1]);
+      }
+      continue;
+    }
+    const nonFlags = args.filter((t) => !t.startsWith("-"));
+    if (cmd === "mv") {
+      for (const t of nonFlags) push(t); // mv removes the source and writes the dest
+    } else if (cmd === "cp") {
+      if (nonFlags.length) push(nonFlags[nonFlags.length - 1]); // destination only
+    } else {
+      for (const t of nonFlags) push(t); // tee/rm/touch/truncate: every target
+    }
+  }
+  return out;
+}
+
 /** Absolute path of a valid unconsumed receipt for `abs`, else undefined. */
 export function findReceipt(abs: string, outDir: string = RECEIPT_DIR): string | undefined {
   let names: string[];
@@ -111,16 +189,46 @@ export function findReceipt(abs: string, outDir: string = RECEIPT_DIR): string |
   return undefined;
 }
 
-const blockReason = (abs: string): string =>
-  `sage-gate (arXiv 2609.36043): this edit touches a persistent self-evolving ` +
-  `artifact (${abs}). Collect paired evidence (w fixes / l regressions / nS ` +
-  `solved) from comparable recent items, then run: python3 ` +
+/** Coerce a ctx.ui.confirm() result to boolean across plausible shapes. */
+function confirmedBy(res: unknown): boolean {
+  if (res === true) return true;
+  if (isRecord(res)) {
+    if ("confirmed" in res && res.confirmed === true) return true;
+    if ("value" in res && res.value === true) return true;
+  }
+  return false;
+}
+
+const blockReason = (abs: string, toolName: string): string =>
+  `sage-gate (arXiv 2609.36043): this ${toolName} touches a persistent ` +
+  `self-evolving artifact (${abs}). Collect paired evidence (w fixes / l ` +
+  `regressions / nS solved) from comparable recent items, then run: python3 ` +
   `~/.omp/tools/sage-gate/sage_gate.py --wins W --losses L --solved N ` +
   `--target ${abs} — an ACCEPT writes a single-use 15-min receipt that unlocks ` +
   `this exact path. ABSTAIN means: don't commit the edit.`;
 
+/** Whether the companion kev-gate plugin is installed (set at session_start). */
+let kevGateActive = false;
+
 export default function sageGate(pi: ExtensionAPI) {
   pi.setLabel("Sage acceptance gate");
+
+  pi.on("session_start", async () => {
+    try {
+      kevGateActive = existsSync(join(homedir(), ".omp", "agent", "extensions", "kev-gate.ts"));
+    } catch {
+      kevGateActive = false;
+    }
+    if (process.env.SAGE_GATE_DEBUG) {
+      console.log(
+        `sage-gate: session_start — kev-gate ${
+          kevGateActive
+            ? "present; bash routed through both gates (kev: danger, sage: artifact)"
+            : "absent; sage-gate self-gates bash alone"
+        }`,
+      );
+    }
+  });
 
   pi.on("tool_call", async (event: unknown, ctx?: GateCtx) => {
     try {
@@ -131,28 +239,67 @@ export default function sageGate(pi: ExtensionAPI) {
           : typeof event.name === "string"
             ? event.name
             : undefined;
-      if (!toolName || !(toolName in GATED_TOOLS)) return; // not our concern
+      if (!toolName) return;
 
-      const candidates = extractCandidatePaths(event.input);
+      // Collect candidate path strings per gated tool.
+      let candidates: string[];
+      if (toolName === "edit" || toolName === "write") {
+        candidates = extractCandidatePaths(event.input);
+      } else if (toolName === "bash") {
+        const command = isRecord(event.input) ? event.input.command : undefined;
+        if (typeof command !== "string" || !command.trim()) return;
+        candidates = extractBashArtifactTargets(command);
+      } else {
+        return; // not a gated tool
+      }
+
       if (candidates.length === 0 && process.env.SAGE_GATE_DEBUG) {
         console.log(`sage-gate: no candidates for ${toolName}: ${JSON.stringify(event.input)}`);
       }
       const base = resolve(ctx?.cwd ?? process.cwd());
 
-      // Two passes: locate receipts for every protected candidate first, so a
-      // blocked call never consumes a receipt it will not use.
+      // Resolve candidates to protected artifacts with their receipt (if any).
       const wanted = candidates
         .filter((raw) => !SKIP_SCHEME.test(raw))
         .map((raw) => resolve(base, expandHome(raw)))
         .filter((p) => isProtected(p))
         .map((abs) => ({ abs, receipt: findReceipt(abs) }));
+      if (wanted.length === 0) return; // nothing protected → allow
 
+      const missing = wanted.filter((w) => !w.receipt);
+      if (missing.length > 0) {
+        if (!ctx?.hasUI || typeof ctx?.ui?.confirm !== "function") {
+          // Headless: no user to rule → block, require a receipt.
+          return { block: true as const, reason: blockReason(missing[0].abs, toolName) };
+        }
+        // Interactive: offer a direct user ruling (bypass) for these artifacts.
+        const paths = missing.map((w) => `  ${w.abs}`).join("\n");
+        const message =
+          `sage-gate: this ${toolName} would modify a protected self-evolving ` +
+          `artifact without a valid evidence receipt:\n${paths}\n\n` +
+          `You are the authority. Rule to allow this write, or collect evidence ` +
+          `first: python3 ~/.omp/tools/sage-gate/sage_gate.py --wins W --losses L ` +
+          `--solved N --target <path> (ACCEPT writes a single-use 15-min receipt). ` +
+          `Allow?`;
+        let allow = false;
+        if (ctx?.ui?.confirm) {
+          try {
+            allow = confirmedBy(await ctx.ui.confirm(message));
+          } catch {
+            allow = false;
+          }
+        }
+        if (!allow) return { block: true as const, reason: blockReason(missing[0].abs, toolName) };
+        // User ruled allow → proceed; consume any receipts that exist below.
+      }
+
+      // Consume single-use receipts for targets that had them.
       for (const { abs, receipt } of wanted) {
-        if (!receipt) return { block: true as const, reason: blockReason(abs) };
+        if (!receipt) continue; // allowed by user ruling; nothing to consume
         try {
-          unlinkSync(receipt); // single use
+          unlinkSync(receipt);
         } catch {
-          return { block: true as const, reason: blockReason(abs) };
+          return { block: true as const, reason: blockReason(abs, toolName) };
         }
       }
       return; // allow

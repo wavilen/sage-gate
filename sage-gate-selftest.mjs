@@ -159,4 +159,75 @@ const { isProtected, findReceipt, extractCandidatePaths } = mod;
   }
 }
 
+// ── Part G: bash artifact gating ───────────────────────────────────────────
+// G1: write-target parsing (unit). G2-G5: handler block/allow/consume/read +
+// interactive user-ruling adjudication. bash targets are best-effort; these
+// cover the common write forms and the read passthrough.
+{
+  // G1: parsing unit tests (no receipts involved)
+  const parse = mod.extractBashArtifactTargets;
+  const captures = (cmd, sub) => parse(cmd).some((p) => p.includes(sub));
+  const A = "/home/u/AGENTS.md";
+  assert.ok(captures(`echo x >> ${A}`, "AGENTS.md"), "G1: >> redirect");
+  assert.ok(captures("echo x > /tmp/out.md", "out.md"), "G1: > redirect");
+  assert.ok(!captures("echo x > /tmp/out.md", "AGENTS"), "G1: non-artifact redirect");
+  assert.ok(captures(`cp src.md ${A}`, "AGENTS.md"), "G1: cp destination");
+  assert.ok(!captures(`cp ${A} /tmp/backup.md`, "AGENTS"), "G1: cp source not gated");
+  assert.ok(captures(`mv ${A} /tmp/x.md`, "AGENTS.md"), "G1: mv source gated");
+  assert.ok(captures(`mv ${A} /tmp/x.md`, "x.md"), "G1: mv destination gated");
+  assert.ok(captures(`rm ${A}`, "AGENTS.md"), "G1: rm");
+  assert.ok(captures(`cat x | tee ${A}`, "AGENTS.md"), "G1: tee");
+  assert.ok(captures(`touch ${A}`, "AGENTS.md"), "G1: touch");
+  assert.ok(captures(`dd of=${A}`, "AGENTS.md"), "G1: dd of=");
+  assert.ok(!captures(`cat ${A}`, "AGENTS"), "G1: cat read not gated");
+  assert.ok(!captures(`grep x ${A}`, "AGENTS"), "G1: grep read not gated");
+  assert.ok(!captures(`ls ${A}`, "AGENTS"), "G1: ls read not gated");
+  assert.deepEqual(parse("cmd 2>&1"), [], "G1: >& dup not captured");
+  assert.deepEqual(parse("ls -la"), [], "G1: no targets");
+  console.log("PASS G1: extractBashArtifactTargets parsing");
+
+  // G2-G5: handler tests with a controlled receipts dir
+  const HANDLER_TMP = mkdtempSync(join(tmpdir(), "sage-gate-bash-"));
+  const prev = process.env.SAGE_GATE_OUT;
+  process.env.SAGE_GATE_OUT = HANDLER_TMP; // RECEIPT_DIR is read at import time
+  try {
+    const { default: sageGate } = await import(EXT + "?bash=" + Date.now());
+    let handler;
+    const pi = { setLabel: () => {}, on: (n, fn) => { if (n === "tool_call") handler = fn; } };
+    sageGate(pi);
+    const ghost = join(homedir(), ".omp", "tools", "sage-gate", "bash-ghost.md");
+
+    // G2: bash write to a protected artifact, no receipt, headless -> BLOCK
+    let res = await handler({ toolName: "bash", input: { command: `echo x >> ${ghost}` } }, { cwd: "/" });
+    assert.ok(res && res.block === true, `G2: expected block, got ${JSON.stringify(res)}`);
+
+    // G3: bash write with a fresh receipt -> ALLOW + consume
+    const ts = Math.floor(Date.now() / 1000);
+    const name = `receipt-${ts}-bash.json`;
+    writeFileSync(join(HANDLER_TMP, name), JSON.stringify({ path: ghost, ts }));
+    res = await handler({ toolName: "bash", input: { command: `echo x >> ${ghost}` } }, { cwd: "/" });
+    assert.equal(res, undefined, `G3: expected allow, got ${JSON.stringify(res)}`);
+    assert.ok(!readdirSync(HANDLER_TMP).includes(name), "G3: receipt consumed");
+
+    // G4: bash read of a protected artifact -> ALLOW (not a write target)
+    res = await handler({ toolName: "bash", input: { command: `cat ${ghost}` } }, { cwd: "/" });
+    assert.equal(res, undefined, "G4: bash read passthrough");
+
+    // G5: bash write, no receipt, WITH UI -> direct user ruling decides
+    let ruling = true;
+    const uiCtx = { cwd: "/", hasUI: true, ui: { confirm: async () => ruling } };
+    res = await handler({ toolName: "bash", input: { command: `echo x >> ${ghost}` } }, uiCtx);
+    assert.equal(res, undefined, `G5a: user ruling allow, got ${JSON.stringify(res)}`);
+    ruling = false;
+    res = await handler({ toolName: "bash", input: { command: `echo x >> ${ghost}` } }, uiCtx);
+    assert.ok(res && res.block === true, "G5b: user ruling deny -> block");
+
+    console.log("PASS G2-G5: bash handler block/allow/consume/read/adjudicate");
+  } finally {
+    if (prev === undefined) delete process.env.SAGE_GATE_OUT;
+    else process.env.SAGE_GATE_OUT = prev;
+    rmSync(HANDLER_TMP, { recursive: true, force: true });
+  }
+}
+
 console.log("ALL SELFTESTS PASSED");
