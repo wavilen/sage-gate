@@ -144,7 +144,7 @@ export default function sageGate(pi: ExtensionAPI) {
       const wanted = candidates
         .filter((raw) => !SKIP_SCHEME.test(raw))
         .map((raw) => resolve(base, expandHome(raw)))
-        .filter(isProtected)
+        .filter((p) => isProtected(p))
         .map((abs) => ({ abs, receipt: findReceipt(abs) }));
 
       for (const { abs, receipt } of wanted) {

@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -113,6 +113,50 @@ const { isProtected, findReceipt, extractCandidatePaths } = mod;
     "Part E: [PATH#TAG] headers",
   );
   console.log("PASS E: extractCandidatePaths both shapes");
+}
+
+// ── Part F: tool_call handler block/allow/consume ───────────────────────────
+// Regression guard for the core gate logic: a protected edit must BLOCK without
+// a receipt and ALLOW+consume with one. Re-imports with a controlled receipt
+// dir (SAGE_GATE_OUT) so the real out/ is never touched. Catches bugs where a
+// helper is passed to .filter/.map and receives the index as an extra argument.
+{
+  const HANDLER_TMP = mkdtempSync(join(tmpdir(), "sage-gate-handler-"));
+  const prev = process.env.SAGE_GATE_OUT;
+  process.env.SAGE_GATE_OUT = HANDLER_TMP; // RECEIPT_DIR is read at import time
+  try {
+    const { default: sageGate } = await import(EXT + "?handler=" + Date.now());
+    let handler;
+    const pi = { setLabel: () => {}, on: (n, fn) => { if (n === "tool_call") handler = fn; } };
+    sageGate(pi);
+    assert.equal(typeof handler, "function", "Part F: tool_call handler captured");
+
+    // Ghost protected path under the real gate dir; need not exist on disk.
+    const ghost = join(homedir(), ".omp", "tools", "sage-gate", "selftest-ghost.md");
+
+    // F1: protected edit without a receipt -> BLOCK
+    let res = await handler({ toolName: "edit", input: { path: ghost } }, { cwd: "/" });
+    assert.ok(res && res.block === true, `Part F: expected block, got ${JSON.stringify(res)}`);
+    assert.match(res.reason, /sage-gate \(arXiv 2609\.36043\)/, "Part F: block reason cites sage-gate");
+
+    // F2: matching fresh receipt -> ALLOW + single-use consume
+    const ts = Math.floor(Date.now() / 1000);
+    const name = `receipt-${ts}-selftest.json`;
+    writeFileSync(join(HANDLER_TMP, name), JSON.stringify({ path: ghost, ts }));
+    res = await handler({ toolName: "edit", input: { path: ghost } }, { cwd: "/" });
+    assert.equal(res, undefined, `Part F: expected allow, got ${JSON.stringify(res)}`);
+    assert.ok(!readdirSync(HANDLER_TMP).includes(name), "Part F: receipt consumed (single-use)");
+
+    // F3: non-gated tool passes through untouched
+    res = await handler({ toolName: "bash", input: { command: "ls" } }, { cwd: "/" });
+    assert.equal(res, undefined, "Part F: bash tool not gated");
+
+    console.log("PASS F: handler block/allow/consume/passthrough");
+  } finally {
+    if (prev === undefined) delete process.env.SAGE_GATE_OUT;
+    else process.env.SAGE_GATE_OUT = prev;
+    rmSync(HANDLER_TMP, { recursive: true, force: true });
+  }
 }
 
 console.log("ALL SELFTESTS PASSED");
