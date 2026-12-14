@@ -1,0 +1,114 @@
+# sage-gate
+
+Statistical acceptance gate for the persistent, self-evolving artifacts of the
+omp coding agent: memory skills, `AGENTS.md`, and extensions. It implements
+SAGE — *A Statistical Acceptance Gate for Self-Evolving Agents*
+([arXiv:2609.36043](https://arxiv.org/abs/2609.36043),
+[PDF](https://arxiv.org/pdf/2609.36043)) — so an edit that rewrites a durable
+artifact is accepted only on paired evidence, never on "average feels better".
+Local only: a stdlib Python CLI plus a Node-builtins extension. No cloud calls,
+no model server.
+
+## Behavior
+
+- **Paired ledger.** From comparable recent task items count `w` (the edit
+  fixes), `l` (the edit breaks), and `nS` (the incumbent already handles).
+- **Accept rule.** `ACCEPT` iff `Δλ > 0 ∧ pλ < α ∧ ρ ≤ τ`; otherwise
+  `ABSTAIN` (keep the incumbent). `no-evidence` (`m = 0`) always abstains with
+  `p = 1`. Exit codes: `0` = ACCEPT, `3` = ABSTAIN, `2` = usage.
+- **Single-use receipt.** On `ACCEPT` with `--target`, the CLI writes one
+  path-keyed receipt under `out/` with a 15-minute TTL. The extension consumes
+  it (unlink) and allows exactly that path once.
+- **Protected defaults.** Memory docs `SKILL.md`, `MEMORY.md`,
+  `memory_summary.md`, `raw_memories.md` under `~/.omp/agent/memories`; any
+  `AGENTS.md`; `~/.omp/agent/extensions/*.ts`; everything under
+  `~/.omp/tools/sage-gate/`.
+- **Gated tools.** `edit` and `write` only. Bash redirections are not gated
+  here (kev-gate / outside-cwd-gate screen bash).
+- **Fail-open.** A bug inside the gate returns allow rather than blocking.
+
+### Gate mechanics
+
+```mermaid
+flowchart TD
+    subgraph EXT["sage-gate.ts — tool_call hook"]
+        EC["edit / write call"] --> PROT{"target protected?"}
+        PROT -- "no" --> ALLOW0["ALLOW — passthrough"]
+        PROT -- "yes" --> REC{"fresh receipt for path?"}
+        REC -- "no" --> BLOCK["BLOCK — sage-gate (arXiv 2609.36043)"]
+        REC -- "yes" --> UNLINK["unlink receipt + ALLOW (single use)"]
+    end
+    subgraph CLI["sage_gate.py — acceptance test"]
+        LED["ledger w / l / nS"] --> TEST{"Δλ>0 ∧ pλ<α ∧ ρ≤τ?"}
+        TEST -- "yes" --> WR["ACCEPT — write single-use receipt, exit 0"]
+        TEST -- "no" --> ABS["ABSTAIN — exit 3, keep incumbent"]
+    end
+    WR -. "receipt unlocks path" .-> REC
+```
+
+## Gate math
+
+```text
+Δλ  = w − λ·ℓ
+ρ   = ℓ / nS        (0 if nS = 0)
+m   = w + ℓ
+qλ  = λ / (1 + λ)
+pλ  = Σ_{k=w..m} C(m,k) · qλ^k · (1−qλ)^(m−k)   (exact, via math.comb)
+```
+
+Defaults: `λ = 1` (one-sided exact McNemar; pass `--lam 2` if regressions
+dominate), `α = 0.05`, `τ = 0.1`. The paper tunes `λ`, `α`, `τ` on a holdout and
+publishes no values — these are this project's fixed defaults.
+
+## Install
+
+Copy `sage-gate.ts` into your omp extension dir and the CLI into its tools dir:
+
+```bash
+cp sage-gate.ts ~/.omp/agent/extensions/
+mkdir -p ~/.omp/tools/sage-gate
+cp sage_gate.py ~/.omp/tools/sage-gate/
+chmod +x ~/.omp/tools/sage-gate/sage_gate.py
+```
+
+Start a new session — extensions load at session start.
+
+To disable, delete or rename the extension file, or add it to `disabledExtensions`
+in `~/.omp/agent/config.yml`:
+
+```yaml
+disabledExtensions:
+  - extension-module:sage-gate
+```
+
+## Workflow rule (optional)
+
+Append this block to your `AGENTS.md` so the agent knows to produce evidence
+before editing artifacts:
+
+```
+## Sage acceptance gate (self-evolving artifacts)
+
+Edits to persistent self-evolving artifacts (memory skills/MEMORY.md under ~/.omp/agent/memories, AGENTS.md, ~/.omp/agent/extensions/*.ts) must pass an acceptance gate: count paired evidence on comparable recent task items — w = fixed by the edit, l = broken by the edit, nS = items the current artifact already handles — then run `python3 ~/.omp/tools/sage-gate/sage_gate.py --wins W --losses L --solved N --target <abs-path>`. Only commit on ACCEPT (enforced by the sage-gate extension; ABSTAIN = keep the current artifact, gather more evidence later). Method: SAGE, arXiv 2609.36043 — never accept an edit on "average feels better"; a regression costs as much as a fix buys and no-evidence always abstains.
+```
+
+## Environment variables
+
+| Variable | Default | Used by | Meaning |
+| --- | --- | --- | --- |
+| `SAGE_GATE_OUT` | `~/.omp/tools/sage-gate/out` | CLI, extension | receipts directory |
+| `SAGE_GATE_DEBUG` | unset | extension | logs the `tool_call` input when a gated call yields no path candidates |
+
+## Self-test
+
+```bash
+node --experimental-strip-types sage-gate-selftest.mjs
+```
+
+Needs `python3` on `PATH`. Fully offline — no model servers, no network.
+
+## Paper
+
+Wang et al., "SAGE: A Statistical Acceptance Gate for Self-Evolving Agents",
+arXiv:2609.36043 (2026).
+<https://arxiv.org/abs/2609.36043> · <https://arxiv.org/pdf/2609.36043>
