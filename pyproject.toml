@@ -1,0 +1,13 @@
+# Tooling config for sage-gate — stdlib-only CLI, no packaging.
+# Lint-only: ruff format deliberately NOT adopted (it would reflow the
+# %-format-heavy CLI code; this setup covers linters only).
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "I", "B"]
+ignore = ["E741"]
+# E741 (ambiguous name "l"): `l` is the SAGE paper's regression-count
+# notation (w / l / nS), mirrored in output strings ("w=5 l=0 nS=3"),
+# README, guide, and selftest regexes — intentional, not a defect.
+# "UP" deliberately omitted: UP031 would rewrite every %-format string.
+# "C90" deliberately omitted: main() complexity is inherent to the CLI
+# dispatch and would force a refactor unrelated to linting.

@@ -1,0 +1,18 @@
+{
+  "name": "sage-gate",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Statistical acceptance gate for persistent self-evolving artifacts (SAGE, arXiv:2609.36043)",
+  "scripts": {
+    "lint": "ruff check . && eslint .",
+    "lint:py": "ruff check .",
+    "lint:js": "eslint ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "typescript-eslint": "^8.76.0"
+  }
+}
