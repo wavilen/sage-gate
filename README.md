@@ -206,6 +206,56 @@ future work, to revisit once the ledger holds labeled data:
 | --- | --- | --- |
 | D2ACCI | [arXiv:2608.17756](https://arxiv.org/abs/2608.17756) | paired-evidence acceptance for self-evolving artifacts |
 | EGE | [arXiv:2611.16378](https://arxiv.org/abs/2611.16378) | fresh confirmation probes (queued refinement) |
-| TRUST | [arXiv:2611.10787](https://arxiv.org/abs/2611.10787) | reuse-aware null inflation — audit items overlapping construction data (queued refinement) |
+| TRUST | [arXiv:2611.10787](https://arxiv.org/abs/2611.10787) | online multiplicity control — false-evolution-rate bound across sequential gate decisions (queued refinement) |
 | FGSE | [arXiv:2611.14326](https://arxiv.org/abs/2611.14326) | fresh confirmation probes (queued refinement) |
-| GovMem | [IEEE 11607557](https://ieeexplore.ieee.org/document/11607557) | dependency-aware support discounting — correlated/copied ledger items inflate McNemar counts (queued refinement) |
+| GovMem | [arXiv:2607.02579](https://arxiv.org/abs/2607.02579) · [IEEE 11607557](https://ieeexplore.ieee.org/document/11607557) | dependency-aware support discounting — correlated/copied ledger items inflate McNemar counts (queued refinement) |
+
+### Refinement ideas — detail
+
+**EGE (arXiv:2611.16378)** separates candidate generation from confirmatory
+adoption: frozen candidates are evaluated on fresh paired audits, requiring
+improvement on a prespecified primary objective plus reference-relative
+non-inferiority for declared capabilities, with evaluator-calibrated
+simultaneous lower bounds (candidate-wise Hoeffding + calibration samples),
+bridge tests for reference replacement, and bounded canary deployment. Ledger
+mapping: outcome labels are this project's fresh-audit side —
+`--ledger-outcome` records whether a counted win held.
+
+**TRUST (arXiv:2611.10787)** uses online multiple-hypothesis testing to
+control a false-evolution-rate bound across rounds; an LLM reads history to
+set how much evidence an update needs. Its inferior-accept ratio drops from
+45.59% (greedy) to 2.78% on HotpotQA/DROP/APPS. Ledger mapping: decision
+records are the substrate such a bound needs; multiplicity control itself
+remains queued.
+
+**FGSE (arXiv:2611.14326)** treats each candidate lesson as a structured
+hypothesis (precondition, behavior change, expected effect, verifier) applied
+only in a temporary state and tested on target-transfer, falsification, and
+archived-regression probes; commit/refine/reject follows measured gain + risk
+(falsification failures 5.0%, regression damage 1.3%, harmful commits 3.6%).
+Ledger mapping: probe-before-commit maps to labeling outcomes before an item
+counts as a durable win.
+
+**GovMem (arXiv:2607.02579 = IEEE 11607557)**: repeated observations are not
+independent evidence (copied from a shared source, shared-prompt-induced,
+stale, or narrower-scoped); a conservative diagnostic policy estimates
+dependency-aware support, retrieves counterevidence, and assigns scope →
+promote/reject/needs-review (false promotion 0.597→0.040 synthetic, recall
+0.960, review burden 0.692; of 133 external high-impact candidates none were
+safe for automatic promotion). Ledger mapping: the duplicate-item warning is
+the crude version — dependency-aware discounting of correlated ledger items
+remains queued.
+
+### Orthogonal vector — memory-augmentation systems
+
+The Landscape above gates *what gets accepted* into durable artifacts. A
+second vector optimizes *what gets remembered*: agent-memory systems like
+[Hindsight](https://hindsight.ai/) (retain / recall / reflect over memory
+banks; OSS, Python/TypeScript/Go/MCP) and similar memory layers (Mem0, Zep,
+Letta/MemGPT, LangMem) push the opposite way — remember more, retrieve
+better, refine indexes. sage-gate minimizes adoption *risk* instead:
+accept only on paired evidence. The vectors are complementary, not
+competing — a memory system is a write-optimizer, a gate is a write-filter.
+No unified KPI spans both vectors yet; the ledger's outcome labels and
+decision records (`--ledger-kpi`) are this project's first step toward
+measuring the gate side of such a dashboard.
