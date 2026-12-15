@@ -251,11 +251,18 @@ remains queued.
 The Landscape above gates *what gets accepted* into durable artifacts. A
 second vector optimizes *what gets remembered*: agent-memory systems like
 [Hindsight](https://hindsight.ai/) (retain / recall / reflect over memory
-banks; OSS, Python/TypeScript/Go/MCP) and similar memory layers (Mem0, Zep,
-Letta/MemGPT, LangMem) push the opposite way — remember more, retrieve
-better, refine indexes. sage-gate minimizes adoption *risk* instead:
-accept only on paired evidence. The vectors are complementary, not
-competing — a memory system is a write-optimizer, a gate is a write-filter.
+banks; OSS, Python/TypeScript/Go/MCP) push the opposite way — remember
+more, retrieve better, refine indexes. The OSS field around them: Mem0
+(memory layer), Zep (temporal knowledge graphs via Graphiti),
+Letta/MemGPT (OS-style memory hierarchy), LangMem (LangChain memory SDK),
+Honcho (Plastic Labs; per-user social memory modeling, self-hostable),
+Cognee (extract-cognify-load graph + vector pipelines), MemOS (memory-OS
+layer: representation + lifecycle scheduling), A-MEM (Zettelkasten-style
+dynamic note linking), OpenViking (Volcengine; agent memory/context
+store), Supermemory (self-hostable memory API). sage-gate minimizes
+adoption *risk* instead: accept only on paired evidence. The vectors are
+complementary, not competing — a memory system is a write-optimizer, a
+gate is a write-filter.
 No unified KPI spans both vectors yet; the ledger's outcome labels and
 decision records (`--ledger-kpi`) are this project's first step toward
 measuring the gate side of such a dashboard.
