@@ -386,4 +386,119 @@ const { isProtected, findReceipt, extractCandidatePaths } = mod;
   }
 }
 
+// ── Part I: outcome labels / decision records / gate self-KPI ──────────────
+// I1 usage errors leave the ledger untouched.
+// I2 --ledger-outcome round-trip (single) + --ledger shows evidence only.
+// I3 --from-ledger appends a decision record (accept/abstain).
+// I4 --ledger-kpi math on a labeled ledger.
+// I5 abstain_then_accept + post_accept_regressions.
+// I6 batch labels are atomic; valid batch prints 'labeled: N records'.
+// I7 --ledger-kpi on an empty/missing ledger: zeros + (n/a), exit 0.
+{
+  const tmp = mkdtempSync(join(tmpdir(), "sage-gate-ledger-i-"));
+  const ledger = join(tmp, "ledger.jsonl");
+  const out = join(tmp, "out");
+  const target = join(tmp, "t.md");
+  const artifactA = join(tmp, "artifact-a.md");
+  const env = { ...process.env, SAGE_GATE_LEDGER: ledger, SAGE_GATE_OUT: out };
+  const run = (...args) => spawnSync("python3", [PY, ...args], { encoding: "utf8", env });
+  const nlines = () => {
+    try { return readFileSync(ledger, "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+  };
+  try {
+    // I1: usage errors, ledger untouched (nothing recorded yet)
+    let r = run("--ledger-outcome", "--item", "ghost", "--outcome", "held");
+    assert.notEqual(r.status, 0, `I1: unknown item must fail, got ${r.status}`);
+    assert.match(r.stderr, /item not found in ledger evidence/, "I1: error message");
+    r = run("--outcome", "held");
+    assert.notEqual(r.status, 0, `I1: --outcome without --ledger-outcome must fail, got ${r.status}`);
+    r = run("--note", "x");
+    assert.notEqual(r.status, 0, `I1: --note without --ledger-outcome must fail, got ${r.status}`);
+    r = run("--ledger-kpi", "--ledger");
+    assert.notEqual(r.status, 0, `I1: --ledger-kpi + --ledger must fail, got ${r.status}`);
+    assert.equal(nlines(), 0, `I1: ledger untouched, got ${nlines()} lines`);
+
+    // I2: single outcome label round-trip
+    for (const item of ["k0", "k1"]) {
+      r = run("--ledger-add", "--item", item, "--incumbent", "missed", "--candidate", "handled");
+      assert.equal(r.status, 0, `I2: ledger-add ${item} exit 0\n${r.stderr}`);
+    }
+    r = run("--ledger-outcome", "--item", "k0", "--outcome", "regressed", "--note", "recurred");
+    assert.equal(r.status, 0, `I2: ledger-outcome exit 0, got ${r.status}\n${r.stderr}`);
+    assert.match(r.stdout, /^labeled: \{"ts"/, "I2: stdout 'labeled: <json>'");
+    assert.ok(readFileSync(ledger, "utf8").includes('"outcome": "regressed"'),
+      "I2: ledger gained an outcome record");
+    r = run("--ledger", "--summary");
+    assert.match(r.stdout, /labeled=1 decisions=0/, "I2: summary labeled=1 decisions=0");
+    r = run("--ledger");
+    assert.doesNotMatch(r.stdout, /"outcome"/, "I2: --ledger prints evidence lines only");
+
+    // I3: --from-ledger appends a decision record (ABSTAIN path)
+    r = run("--from-ledger", "--target", target);
+    assert.equal(r.status, 3, `I3: ABSTAIN exit 3, got ${r.status}\n${r.stdout}${r.stderr}`);
+    assert.ok(readFileSync(ledger, "utf8").includes('"decision": "abstain"'),
+      "I3: decision record appended");
+    r = run("--ledger", "--summary");
+    assert.match(r.stdout, /decisions=1/, "I3: summary decisions=1");
+
+    // I4: KPI math
+    r = run("--ledger-kpi");
+    assert.equal(r.status, 0, `I4: ledger-kpi exit 0, got ${r.status}\n${r.stderr}`);
+    assert.match(r.stdout, /kpi: evidence=2 labeled=1 \(50\.0% of 2\) decisions=1 accept=0 abstain=1/,
+      "I4: coverage line");
+    assert.match(r.stdout, /kpi: false_win_rate=1\/1 \(100\.0%\)/, "I4: false_win_rate line");
+    assert.match(r.stdout, /kpi: abstain_then_accept=0/, "I4: abstain_then_accept line");
+    assert.match(r.stdout, /warn: labeled=1/, "I4: unstable-rates warning");
+
+    // I5: abstain-then-accept + post-accept regression
+    r = run("--from-ledger", "--artifact", artifactA, "--target", target);
+    assert.equal(r.status, 3, `I5: pre-accept ABSTAIN exit 3, got ${r.status}\n${r.stdout}${r.stderr}`);
+    for (const item of ["k2", "k3", "k4"]) {
+      r = run("--ledger-add", "--item", item, "--incumbent", "missed", "--candidate", "handled");
+      assert.equal(r.status, 0, `I5: ledger-add ${item}\n${r.stderr}`);
+    }
+    r = run("--from-ledger", "--artifact", artifactA, "--target", target);
+    assert.equal(r.status, 0, `I5: ACCEPT exit 0, got ${r.status}\n${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /ACCEPT w=5 l=0 nS=0/, "I5: counts w=5 l=0 nS=0");
+    r = run("--ledger-kpi");
+    assert.match(r.stdout, /kpi: abstain_then_accept=1/, "I5: abstain_then_accept=1");
+    r = run("--ledger-add", "--item", "k5", "--incumbent", "missed", "--candidate", "handled",
+      "--artifact", artifactA);
+    assert.equal(r.status, 0, `I5: tagged ledger-add exit 0\n${r.stderr}`);
+    r = run("--ledger-outcome", "--item", "k5", "--outcome", "regressed", "--artifact", artifactA);
+    assert.equal(r.status, 0, `I5: tagged ledger-outcome exit 0\n${r.stderr}`);
+    r = run("--ledger-kpi");
+    assert.match(r.stdout, /kpi: post_accept_regressions=1/, "I5: post_accept_regressions=1");
+    assert.match(r.stdout, /kpi: abstain_then_accept=1/, "I5: abstain_then_accept still 1");
+
+    // I6: batch labels — atomic on invalid, success prints record count
+    const before = nlines();
+    r = run("--ledger-outcome", "--entries",
+      '[{"item":"k1","outcome":"held"},{"item":"k2","outcome":"bad"}]');
+    assert.notEqual(r.status, 0, `I6: invalid batch must fail, got ${r.status}`);
+    assert.equal(nlines(), before, `I6: atomic batch, ledger lines ${before} -> ${nlines()}`);
+    r = run("--ledger-outcome", "--entries", '[{"item":"k1","outcome":"held"}]', "--item", "x");
+    assert.notEqual(r.status, 0, `I6: --entries + --item must fail, got ${r.status}`);
+    r = run("--ledger-outcome", "--entries",
+      '[{"item":"k1","outcome":"held"},{"item":"k3","outcome":"held"}]');
+    assert.equal(r.status, 0, `I6: valid batch exit 0, got ${r.status}\n${r.stderr}`);
+    assert.match(r.stdout, /^labeled: 2 records/, "I6: stdout 'labeled: 2 records'");
+
+    // I7: empty/missing ledger KPI
+    const tmp2 = mkdtempSync(join(tmpdir(), "sage-gate-ledger-i7-"));
+    const env2 = { ...process.env, SAGE_GATE_LEDGER: join(tmp2, "ledger.jsonl"), SAGE_GATE_OUT: join(tmp2, "out") };
+    const run2 = (...args) => spawnSync("python3", [PY, ...args], { encoding: "utf8", env: env2 });
+    r = run2("--ledger-kpi");
+    assert.equal(r.status, 0, `I7: empty ledger kpi exit 0, got ${r.status}\n${r.stderr}`);
+    assert.match(r.stdout, /evidence=0 labeled=0/, "I7: zero counts");
+    assert.match(r.stdout, /\(n\/a/, "I7: (n/a) rates");
+    assert.match(r.stdout, /warn: labeled=0/, "I7: warning line");
+    rmSync(tmp2, { recursive: true, force: true });
+
+    console.log("PASS I: outcome labels / decision records / kpi");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 console.log("ALL SELFTESTS PASSED");

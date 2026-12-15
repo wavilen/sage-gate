@@ -126,6 +126,13 @@ python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger [--window 50]
 
 # 3. count + decide for the artifact you want to edit
 python3 ~/.omp/tools/sage-gate/sage_gate.py --from-ledger --target <abs-path>
+
+# 4. label an item when later re-verification changes its result
+python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger-outcome \
+  --item "fix flaky parser test" --outcome held|regressed [--note "<text>"]
+
+# 5. measure the gate itself (full ledger; --window does not apply)
+python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger-kpi [--artifact <abs-path>]
 ```
 
 Counting rule: `w` = entries with `incumbent=missed` and `candidate=handled`
@@ -140,6 +147,21 @@ Re-adding an exact item string already in the ledger prints a
 `warn: duplicate item` line (exact-match only). `--ledger --summary` prints
 only the counts line (`nS/w/l/dupes`). An ABSTAIN verdict prints a `hint:`
 line telling how many wins remain to reach the gate.
+
+The ledger file holds three record types, decided by key presence: evidence
+entries (`--ledger-add`), outcome records (`--ledger-outcome`), and decision
+records — every `--from-ledger` run appends one automatically (accept/abstain
+with the counts and artifact it saw), so the gate's own decision history needs
+no extra flags. `--ledger` displays evidence entries only and reports
+`labeled=` (distinct evidence items that carry an outcome) and `decisions=`
+counts. `--ledger-kpi` joins all record types into gate self-KPI metrics over
+the FULL ledger (`--window` is ignored — meta-evaluation is lifetime):
+`false_win_rate` = counted wins (w-side labels) whose latest outcome is
+`regressed` — realized false-accepts; `post_accept_regressions` = regressions
+on an artifact attributed after an `ACCEPT` decision for that artifact;
+`abstain_then_accept` = `ABSTAIN`-then-`ACCEPT` flips on the same artifact
+(proxy false-rejects). Rates are unstable below 5 labeled items and warned as
+such.
 
 At defaults (λ=1, α=0.05, τ=0.1) ACCEPT needs **≥5 wins with 0 losses**
 (p = 0.5^w < 0.05), so a single task can never clear the bar — expect
@@ -158,7 +180,7 @@ question over the ledger before deciding. Not wired into the CLI.
 | --- | --- | --- | --- |
 | `SAGE_GATE_OUT` | `~/.omp/tools/sage-gate/out` | CLI, extension | receipts directory |
 | `SAGE_GATE_DEBUG` | unset | extension | logs the `tool_call` input when a gated call yields no path candidates |
-| `SAGE_GATE_LEDGER` | `~/.omp/tools/sage-gate/ledger.jsonl` | CLI | paired-evidence ledger (JSONL) |
+| `SAGE_GATE_LEDGER` | `~/.omp/tools/sage-gate/ledger.jsonl` | CLI | paired-evidence ledger (JSONL: evidence, outcome, decision records) |
 
 ## Self-test
 

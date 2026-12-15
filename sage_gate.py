@@ -13,6 +13,11 @@ ACCEPT iff  delta = w - lam*l > 0
 otherwise ABSTAIN (keep the incumbent). Exit 0 = ACCEPT, 3 = ABSTAIN, 2 = usage.
 On ACCEPT with --target, writes one single-use receipt under out/ that the
 sage-gate omp extension consumes to unlock that exact path for 15 minutes.
+
+The ledger file (JSONL, append-only) holds three record types, discriminated
+by key presence: evidence entries (--ledger-add), outcome records
+(--ledger-outcome), and decision records (appended automatically by
+--from-ledger). --ledger-kpi joins them into gate self-KPI metrics.
 """
 import argparse
 import json
@@ -93,6 +98,53 @@ def count_ledger(entries, artifact=None, window=None):
     return w, l, nS
 
 
+def kpi_metrics(entries):
+    """(dict) gate self-KPI over the FULL ledger. Keys: evidence, labeled,
+    labeled_w, false_wins, decisions, accepts, abstains,
+    post_accept_regressions, abstain_then_accept."""
+    evidence = [(i, e) for i, e in enumerate(entries)
+                if "outcome" not in e and "decision" not in e]
+    outcomes = [(i, e) for i, e in enumerate(entries) if "outcome" in e]
+    decisions = [(i, e) for i, e in enumerate(entries) if "decision" in e]
+    latest_evidence = {}
+    for i, e in evidence:
+        latest_evidence[e.get("item")] = (i, e)
+    latest_outcome = {}
+    for i, e in outcomes:
+        latest_outcome[e.get("item")] = (i, e)
+    labeled = [item for item in latest_evidence if item in latest_outcome]
+    w_items = {item for item, (_i, e) in latest_evidence.items()
+               if e.get("incumbent") == "missed" and e.get("candidate") == "handled"}
+    labeled_w = [item for item in w_items if item in latest_outcome]
+    false_wins = [item for item in labeled_w
+                  if latest_outcome[item][1].get("outcome") == "regressed"]
+    accepts = [(i, e) for i, e in decisions if e.get("decision") == "accept"]
+    abstains = [(i, e) for i, e in decisions if e.get("decision") == "abstain"]
+    post_accept_regressions = 0
+    for oi, o in latest_outcome.values():
+        if o.get("outcome") != "regressed" or o.get("artifact") is None:
+            continue
+        art = o.get("artifact")
+        if any(ai < oi and d.get("artifact") == art for ai, d in accepts):
+            post_accept_regressions += 1
+    abstain_then_accept = 0
+    for ai, d in accepts:
+        art = d.get("artifact")
+        if any(bi < ai and b.get("artifact") == art for bi, b in abstains):
+            abstain_then_accept += 1
+    return {
+        "evidence": len(latest_evidence),
+        "labeled": len(labeled),
+        "labeled_w": len(labeled_w),
+        "false_wins": len(false_wins),
+        "decisions": len(decisions),
+        "accepts": len(accepts),
+        "abstains": len(abstains),
+        "post_accept_regressions": post_accept_regressions,
+        "abstain_then_accept": abstain_then_accept,
+    }
+
+
 EXPLAIN_GUIDE = """\
 SAGE evidence guide (arXiv 2609.36043)
 
@@ -123,6 +175,20 @@ LEDGER WORKFLOW:
          --target <abs path>
      ACCEPT writes a single-use receipt under out/ unlocking that exact
      path for 15 minutes.
+
+OUTCOME LABELS + GATE KPI (META-EVALUATION):
+  label an item when later re-verification changes its result:
+    python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger-outcome \
+      --item "<desc>" --outcome held|regressed [--note "<text>"]
+    batch: --ledger-outcome --entries '[{"item":"...","outcome":"regressed"}]'
+  every --from-ledger run appends a decision record (accept/abstain) —
+  the gate's own history, no extra flags needed.
+  measure the gate itself (FULL ledger; --window does not apply):
+    python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger-kpi [--artifact <path>]
+  false_win_rate = counted wins that later regressed (realized false-accepts);
+  post_accept_regressions = regressions attributed to an artifact after it
+  was ACCEPTed; abstain_then_accept = ABSTAIN-then-ACCEPT flips (proxy
+  false-rejects). Rates are unstable below 5 labeled items.
 
 SYSTEM-1 ASSIST (ADVISORY ONLY):
   the ask_kev tool (Kev-4B, /v1/systemone) can pre-classify items, but
@@ -168,6 +234,10 @@ def main(argv):
                     help="ledger-add: candidate-edit result (default untested)")
     ap.add_argument("--artifact", help="artifact path this evidence belongs to (normalized to abs)")
     ap.add_argument("--entries", help='ledger-add: JSON array, e.g. [{"item":"...","incumbent":"missed","candidate":"handled","artifact":null}]')
+    ap.add_argument("--ledger-outcome", action="store_true", help="append an outcome label for an existing ledger item")
+    ap.add_argument("--outcome", choices=["held", "regressed"], help="ledger-outcome: held|regressed")
+    ap.add_argument("--note", help="ledger-outcome: optional free-text note")
+    ap.add_argument("--ledger-kpi", action="store_true", help="print gate self-KPI over the full ledger (--window ignored)")
     ap.add_argument("--from-ledger", action="store_true", help="count ledger evidence and decide for --target")
     ap.add_argument("--explain", action="store_true", help="print the evidence guide")
     a = ap.parse_args(argv)
@@ -175,10 +245,16 @@ def main(argv):
     if a.check:
         return selfcheck()
 
-    if a.entries is not None and not a.ledger_add:
-        ap.error("--entries requires --ledger-add")
+    if a.entries is not None and not (a.ledger_add or a.ledger_outcome):
+        ap.error("--entries requires --ledger-add or --ledger-outcome")
     if a.summary and not a.ledger:
         ap.error("--summary requires --ledger")
+    if a.ledger_kpi and (a.ledger or a.ledger_add or a.ledger_outcome):
+        ap.error("--ledger-kpi cannot combine with --ledger/--ledger-add/--ledger-outcome")
+    if a.outcome is not None and not a.ledger_outcome:
+        ap.error("--outcome requires --ledger-outcome")
+    if a.note is not None and not a.ledger_outcome:
+        ap.error("--note requires --ledger-outcome")
 
     if a.explain:
         print(EXPLAIN_GUIDE, end="")
@@ -186,13 +262,18 @@ def main(argv):
 
     if a.ledger:
         entries = read_ledger()
-        shown = entries[-a.window:] if a.window > 0 else []
+        shown_raw = entries[-a.window:] if a.window > 0 else []
+        shown = [e for e in shown_raw if "outcome" not in e and "decision" not in e]
+        outcome_items = {e.get("item") for e in shown_raw if "outcome" in e}
+        decision_count = sum(1 for e in shown_raw if "decision" in e)
         if not a.summary:
             for e in shown:
                 print(json.dumps(e))
-        w, l, nS = count_ledger(entries, window=a.window)
+        w, l, nS = count_ledger(shown)
         dupes = len(shown) - len({e.get("item") for e in shown})
-        print("ledger: %d entries shown, nS=%d w=%d l=%d dupes=%d" % (len(shown), nS, w, l, dupes))
+        labeled = len(outcome_items & {e.get("item") for e in shown})
+        print("ledger: %d entries shown, nS=%d w=%d l=%d dupes=%d labeled=%d decisions=%d"
+              % (len(shown), nS, w, l, dupes, labeled, decision_count))
         return 0
 
     if a.ledger_add:
@@ -230,7 +311,7 @@ def main(argv):
                     "candidate": cand,
                     "artifact": os.path.abspath(os.path.expanduser(art)) if art else None,
                 })
-            seen = {e.get("item") for e in read_ledger()}
+            seen = {e.get("item") for e in read_ledger() if "outcome" not in e and "decision" not in e}
             for e in new_entries:
                 if e["item"] in seen:
                     print('warn: duplicate item "%s" already recorded (counts may inflate)' % e["item"])
@@ -252,7 +333,7 @@ def main(argv):
             "candidate": a.candidate if a.candidate is not None else "untested",
             "artifact": os.path.abspath(os.path.expanduser(a.artifact)) if a.artifact else None,
         }
-        seen = {e.get("item") for e in read_ledger()}
+        seen = {e.get("item") for e in read_ledger() if "outcome" not in e and "decision" not in e}
         if entry["item"] in seen:
             print('warn: duplicate item "%s" already recorded (counts may inflate)' % entry["item"])
         os.makedirs(os.path.dirname(LEDGER_FILE), exist_ok=True)
@@ -261,12 +342,85 @@ def main(argv):
         print("added: %s" % json.dumps(entry))
         return 0
 
+    if a.ledger_outcome:
+        evidence_items = {e.get("item") for e in read_ledger()
+                          if "outcome" not in e and "decision" not in e}
+        if a.entries is not None:
+            for fname, fval in (("--item", a.item), ("--outcome", a.outcome),
+                                ("--note", a.note), ("--artifact", a.artifact)):
+                if fval is not None:
+                    ap.error("--entries cannot combine with %s" % fname)
+            try:
+                items = json.loads(a.entries)
+            except ValueError:
+                ap.error("--entries: invalid JSON")
+            if not isinstance(items, list):
+                ap.error("--entries: must be a JSON array")
+            records = []
+            for i, el in enumerate(items):
+                if not isinstance(el, dict):
+                    ap.error("entries[%d]: must be an object" % i)
+                item = el.get("item")
+                if not isinstance(item, str) or not item:
+                    ap.error("entries[%d]: item must be a non-empty string" % i)
+                out = el.get("outcome")
+                if out not in ("held", "regressed"):
+                    ap.error("entries[%d]: outcome must be held|regressed" % i)
+                note = el.get("note")
+                if note is not None and not isinstance(note, str):
+                    ap.error("entries[%d]: note must be a string or null" % i)
+                art = el.get("artifact")
+                if art is not None and not isinstance(art, str):
+                    ap.error("entries[%d]: artifact must be a string or null" % i)
+                records.append({
+                    "ts": int(time.time()),
+                    "item": item,
+                    "outcome": out,
+                    "note": note,
+                    "artifact": os.path.abspath(os.path.expanduser(art)) if art else None,
+                })
+            for i, r in enumerate(records):
+                if r["item"] not in evidence_items:
+                    ap.error("entries[%d]: --ledger-outcome: item not found in ledger evidence (record it via --ledger-add first)" % i)
+            os.makedirs(os.path.dirname(LEDGER_FILE), exist_ok=True)
+            with open(LEDGER_FILE, "a") as f:
+                for r in records:
+                    f.write(json.dumps(r) + "\n")
+            print("labeled: %d records" % len(records))
+            return 0
+        if a.item is None or a.outcome is None:
+            ap.error("--item and --outcome are required with --ledger-outcome (or use --entries)")
+        if a.item not in evidence_items:
+            ap.error("--ledger-outcome: item not found in ledger evidence (record it via --ledger-add first)")
+        record = {
+            "ts": int(time.time()),
+            "item": a.item,
+            "outcome": a.outcome,
+            "note": a.note,
+            "artifact": os.path.abspath(os.path.expanduser(a.artifact)) if a.artifact else None,
+        }
+        os.makedirs(os.path.dirname(LEDGER_FILE), exist_ok=True)
+        with open(LEDGER_FILE, "a") as f:
+            f.write(json.dumps(record) + "\n")
+        print("labeled: %s" % json.dumps(record))
+        return 0
+
     if a.from_ledger:
         if a.target is None:
             ap.error("--target is required with --from-ledger")
         artifact = os.path.abspath(os.path.expanduser(a.artifact)) if a.artifact else None
         w, l, nS = count_ledger(read_ledger(), artifact=artifact, window=a.window)
         ok, reason, delta, p, rho = decide(w, l, nS, a.lam, a.alpha, a.tau)
+        os.makedirs(os.path.dirname(LEDGER_FILE), exist_ok=True)
+        with open(LEDGER_FILE, "a") as f:
+            f.write(json.dumps({
+                "ts": int(time.time()),
+                "decision": "accept" if ok else "abstain",
+                "target": os.path.abspath(os.path.expanduser(a.target)),
+                "artifact": artifact,
+                "w": w, "l": l, "nS": nS,
+                "reason": reason,
+            }) + "\n")
         line = "ACCEPT" if ok else "ABSTAIN"
         line += " w=%d l=%d nS=%d delta=%s p=%.5f rho=%.3f lam=%s alpha=%s tau=%s" % (
             w, l, nS, delta, p, rho, a.lam, a.alpha, a.tau)
@@ -289,6 +443,27 @@ def main(argv):
                 else:
                     print("hint: no win count satisfies the gate at current l/nS — see --explain")
         return 0 if ok else 3
+
+    if a.ledger_kpi:
+        entries = read_ledger()
+        if a.artifact is not None:
+            artifact = os.path.abspath(os.path.expanduser(a.artifact))
+            entries = [e for e in entries if e.get("artifact") in (artifact, None)]
+        m = kpi_metrics(entries)
+        E, L = m["evidence"], m["labeled"]
+        cov = ("%.1f%% of %d" % (100.0 * L / E, E)) if E else "n/a of %d" % E
+        print("kpi: evidence=%d labeled=%d (%s) decisions=%d accept=%d abstain=%d"
+              % (E, L, cov, m["decisions"], m["accepts"], m["abstains"]))
+        FW, LW = m["false_wins"], m["labeled_w"]
+        rate = ("%.1f%%" % (100.0 * FW / LW)) if LW else "n/a"
+        print("kpi: false_win_rate=%d/%d (%s) [w-side labels with outcome=regressed]" % (FW, LW, rate))
+        print("kpi: post_accept_regressions=%d [regressed-labeled items on an accepted artifact after the ACCEPT decision]"
+              % m["post_accept_regressions"])
+        print("kpi: abstain_then_accept=%d [proxy false-reject: ACCEPT decided after an earlier ABSTAIN on the same artifact]"
+              % m["abstain_then_accept"])
+        if L < 5:
+            print("warn: labeled=%d — rates unstable below 5 labeled items" % L)
+        return 0
 
     for flag in ("wins", "losses", "solved"):
         if getattr(a, flag) is None:
