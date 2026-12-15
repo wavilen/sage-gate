@@ -201,11 +201,15 @@ function confirmedBy(res: unknown): boolean {
 
 const blockReason = (abs: string, toolName: string): string =>
   `sage-gate (arXiv 2609.36043): this ${toolName} touches a persistent ` +
-  `self-evolving artifact (${abs}). Collect paired evidence (w fixes / l ` +
-  `regressions / nS solved) from comparable recent items, then run: python3 ` +
-  `~/.omp/tools/sage-gate/sage_gate.py --wins W --losses L --solved N ` +
-  `--target ${abs} — an ACCEPT writes a single-use 15-min receipt that unlocks ` +
-  `this exact path. ABSTAIN means: don't commit the edit.`;
+  `self-evolving artifact (${abs}). Record paired evidence with the ` +
+  `evidence ledger: as tasks complete run python3 ` +
+  `~/.omp/tools/sage-gate/sage_gate.py --ledger-add --item <desc> ` +
+  `--incumbent handled|missed --candidate handled|missed, then ` +
+  `--from-ledger --target ${abs} to count and decide. Defaults need ` +
+  `>=5 wins with 0 losses; below that expect ABSTAIN. Full guide: ` +
+  `python3 ~/.omp/tools/sage-gate/sage_gate.py --explain. An ACCEPT ` +
+  `writes a single-use 15-min receipt that unlocks this exact path. ` +
+  `ABSTAIN means: don't commit the edit.`;
 
 /** Whether the companion kev-gate plugin is installed (set at session_start). */
 let kevGateActive = false;
@@ -277,9 +281,12 @@ export default function sageGate(pi: ExtensionAPI) {
         const message =
           `sage-gate: this ${toolName} would modify a protected self-evolving ` +
           `artifact without a valid evidence receipt:\n${paths}\n\n` +
-          `You are the authority. Rule to allow this write, or collect evidence ` +
-          `first: python3 ~/.omp/tools/sage-gate/sage_gate.py --wins W --losses L ` +
-          `--solved N --target <path> (ACCEPT writes a single-use 15-min receipt). ` +
+          `You are the authority — rule to allow this write now. The rigorous ` +
+          `path: record task outcomes via python3 ` +
+          `~/.omp/tools/sage-gate/sage_gate.py --ledger-add, then ` +
+          `--from-ledger --target <path> (see --explain for the full guide). ` +
+          `Note: ask_kev can pre-classify items but is advisory (low ` +
+          `confidence). ` +
           `Allow?`;
         let allow = false;
         if (ctx?.ui?.confirm) {

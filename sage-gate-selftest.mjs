@@ -11,7 +11,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -227,6 +227,162 @@ const { isProtected, findReceipt, extractCandidatePaths } = mod;
     if (prev === undefined) delete process.env.SAGE_GATE_OUT;
     else process.env.SAGE_GATE_OUT = prev;
     rmSync(HANDLER_TMP, { recursive: true, force: true });
+  }
+}
+
+// ── Part H: evidence ledger ────────────────────────────────────────────────
+// H1 round-trip: 5 wins / 0 losses / 3 solved -> ACCEPT + receipt.
+// H2 below threshold: 2 wins -> ABSTAIN (exit 3), no receipt.
+// H3 --explain prints the guide. H4 --ledger prints entries + summary.
+// H5 invalid --incumbent -> usage error (non-zero exit), ledger untouched.
+{
+  const tmp = mkdtempSync(join(tmpdir(), "sage-gate-ledger-"));
+  const ledger = join(tmp, "ledger.jsonl");
+  const out = join(tmp, "out");
+  const target = join(tmp, "target.md");
+  const env = { ...process.env, SAGE_GATE_LEDGER: ledger, SAGE_GATE_OUT: out };
+  const run = (...args) => spawnSync("python3", [PY, ...args], { encoding: "utf8", env });
+  try {
+    // H5 first: usage errors must not touch the ledger
+    let r = run("--ledger-add", "--item", "x", "--incumbent", "bogus");
+    assert.notEqual(r.status, 0, `H5: invalid --incumbent must fail, got ${r.status}`);
+
+    // H1: accumulate 5 wins + 3 incumbent-handled entries
+    for (let i = 0; i < 5; i++) {
+      r = run("--ledger-add", "--item", "win" + i, "--incumbent", "missed", "--candidate", "handled");
+      assert.equal(r.status, 0, `H1: ledger-add exit 0, got ${r.status}\n${r.stderr}`);
+      assert.match(r.stdout, /^added: /, "H1: stdout 'added: <json>'");
+    }
+    for (let i = 0; i < 3; i++) {
+      r = run("--ledger-add", "--item", "solved" + i, "--incumbent", "handled");
+      assert.equal(r.status, 0, `H1: ledger-add (solved) exit 0\n${r.stderr}`);
+    }
+    r = run("--from-ledger", "--target", target);
+    assert.equal(r.status, 0, `H1: from-ledger ACCEPT exit 0, got ${r.status}\n${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /ACCEPT w=5 l=0 nS=3/, "H1: counts w=5 l=0 nS=3");
+    const receipts = readdirSync(out).filter((n) => n.startsWith("receipt-"));
+    assert.equal(receipts.length, 1, `H1: one receipt, got ${receipts.length}`);
+    const rec = JSON.parse(readFileSync(join(out, receipts[0]), "utf8"));
+    assert.equal(rec.path, target, "H1: receipt keyed to target");
+
+    // H4: --ledger prints entries + summary
+    r = run("--ledger");
+    assert.equal(r.status, 0, `H4: --ledger exit 0\n${r.stderr}`);
+    assert.match(r.stdout, /ledger: 8 entries shown, nS=3 w=5 l=0/, "H4: summary line");
+
+    // H3: --explain prints the guide
+    r = run("--explain");
+    assert.equal(r.status, 0, `H3: --explain exit 0\n${r.stderr}`);
+    assert.ok(r.stdout.includes("w   items") && r.stdout.includes("SYSTEM-1 ASSIST"), "H3: guide content");
+
+    // H2: fresh ledger below threshold -> ABSTAIN, no receipt
+    const tmp2 = mkdtempSync(join(tmpdir(), "sage-gate-ledger2-"));
+    const env2 = { ...process.env, SAGE_GATE_LEDGER: join(tmp2, "ledger.jsonl"), SAGE_GATE_OUT: join(tmp2, "out") };
+    const run2 = (...args) => spawnSync("python3", [PY, ...args], { encoding: "utf8", env: env2 });
+    for (let i = 0; i < 2; i++) {
+      const rr = run2("--ledger-add", "--item", "w" + i, "--incumbent", "missed", "--candidate", "handled");
+      assert.equal(rr.status, 0, `H2: ledger-add exit 0\n${rr.stderr}`);
+    }
+    r = run2("--from-ledger", "--target", join(tmp2, "t.md"));
+    assert.equal(r.status, 3, `H2: ABSTAIN exit 3, got ${r.status}\n${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /ABSTAIN w=2 l=0 nS=0/, "H2: counts w=2");
+    let receipts2 = [];
+    try { receipts2 = readdirSync(join(tmp2, "out")); } catch { /* never created */ }
+    assert.equal(receipts2.length, 0, "H2: no receipt written");
+    rmSync(tmp2, { recursive: true, force: true });
+
+    console.log("PASS H: ledger round-trip / threshold / explain / usage error");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ── Part H2: batch --entries, duplicate guard, ABSTAIN hint, --summary ──────
+// H6 batch add + counts + atomicity + flag-combo errors.
+// H7 duplicate warning + dupes= count.
+// H8 ABSTAIN hint (wins-remaining + rho cap violated).
+// H9 --summary counts-only line; --summary without --ledger errors.
+{
+  const tmp = mkdtempSync(join(tmpdir(), "sage-gate-ledger-h2-"));
+  const ledger = join(tmp, "ledger.jsonl");
+  const out = join(tmp, "out");
+  const env = { ...process.env, SAGE_GATE_LEDGER: ledger, SAGE_GATE_OUT: out };
+  const run = (...args) => spawnSync("python3", [PY, ...args], { encoding: "utf8", env });
+  const nlines = () => readFileSync(ledger, "utf8").split("\n").filter(Boolean).length;
+  try {
+    // H6: batch add of two win entries in one call
+    let r = run("--ledger-add", "--entries",
+      '[{"item":"b1","incumbent":"missed","candidate":"handled"},{"item":"b2","incumbent":"missed","candidate":"handled"}]');
+    assert.equal(r.status, 0, `H6: batch add exit 0, got ${r.status}\n${r.stderr}`);
+    assert.match(r.stdout, /^added: 2 entries/, "H6: stdout 'added: 2 entries'");
+    r = run("--from-ledger", "--target", join(tmp, "t.md"));
+    assert.equal(r.status, 3, `H6: 2 wins below threshold -> ABSTAIN, got ${r.status}`);
+    assert.match(r.stdout, /ABSTAIN w=2 l=0 nS=0/, "H6: counts w=2 l=0 nS=0");
+
+    // H6 atomicity: an invalid element leaves the ledger unchanged
+    const before = nlines();
+    r = run("--ledger-add", "--entries", '[{"item":"ok","incumbent":"missed"},{"item":"bad"}]');
+    assert.notEqual(r.status, 0, `H6: invalid element must fail, got ${r.status}`);
+    assert.equal(nlines(), before, `H6: atomic batch, ledger lines ${before} -> ${nlines()}`);
+
+    // H6 flag-combo errors
+    r = run("--entries", "[]");
+    assert.notEqual(r.status, 0, `H6: --entries without --ledger-add must fail, got ${r.status}`);
+    r = run("--ledger-add", "--entries", "[]", "--item", "x");
+    assert.notEqual(r.status, 0, `H6: --entries + --item must fail, got ${r.status}`);
+
+    // H7: duplicate item warning + dupes count
+    r = run("--ledger-add", "--item", "dup", "--incumbent", "missed", "--candidate", "handled");
+    assert.equal(r.status, 0, `H7: first dup add exit 0\n${r.stderr}`);
+    assert.doesNotMatch(r.stdout, /warn: duplicate/, "H7: first add no warning");
+    r = run("--ledger-add", "--item", "dup", "--incumbent", "missed", "--candidate", "handled");
+    assert.equal(r.status, 0, `H7: second dup add exit 0\n${r.stderr}`);
+    assert.match(r.stdout, /warn: duplicate item "dup"/, "H7: second add warns");
+    r = run("--ledger");
+    assert.match(r.stdout, /dupes=1/, "H7: summary counts dupes=1");
+
+    // H8: ABSTAIN hint (wins remaining) on a fresh 2-win ledger
+    const tmp2 = mkdtempSync(join(tmpdir(), "sage-gate-ledger-h8-"));
+    const env2 = { ...process.env, SAGE_GATE_LEDGER: join(tmp2, "ledger.jsonl"), SAGE_GATE_OUT: join(tmp2, "out") };
+    const run2 = (...args) => spawnSync("python3", [PY, ...args], { encoding: "utf8", env: env2 });
+    for (let i = 0; i < 2; i++) {
+      const rr = run2("--ledger-add", "--item", "w" + i, "--incumbent", "missed", "--candidate", "handled");
+      assert.equal(rr.status, 0, `H8: ledger-add exit 0\n${rr.stderr}`);
+    }
+    r = run2("--from-ledger", "--target", join(tmp2, "t.md"));
+    assert.equal(r.status, 3, `H8: ABSTAIN exit 3, got ${r.status}`);
+    assert.match(r.stdout, /need >= 3 more wins \(target w>=5/, "H8: wins-remaining hint");
+
+    // H8: rho cap violated hint (w=2, l=2, nS=2, rho=1.0)
+    const tmp3 = mkdtempSync(join(tmpdir(), "sage-gate-ledger-rho-"));
+    const env3 = { ...process.env, SAGE_GATE_LEDGER: join(tmp3, "ledger.jsonl"), SAGE_GATE_OUT: join(tmp3, "out") };
+    const run3 = (...args) => spawnSync("python3", [PY, ...args], { encoding: "utf8", env: env3 });
+    const rhoBatch = JSON.stringify([
+      { item: "w1", incumbent: "missed", candidate: "handled" },
+      { item: "w2", incumbent: "missed", candidate: "handled" },
+      { item: "r1", incumbent: "handled", candidate: "missed" },
+      { item: "r2", incumbent: "handled", candidate: "missed" },
+    ]);
+    const rr3 = run3("--ledger-add", "--entries", rhoBatch);
+    assert.equal(rr3.status, 0, `H8: rho batch add exit 0\n${rr3.stderr}`);
+    r = run3("--from-ledger", "--target", join(tmp3, "t.md"));
+    assert.equal(r.status, 3, `H8: rho ABSTAIN exit 3, got ${r.status}`);
+    assert.match(r.stdout, /rho cap violated/, "H8: rho cap hint");
+    rmSync(tmp2, { recursive: true, force: true });
+    rmSync(tmp3, { recursive: true, force: true });
+
+    // H9: --summary prints exactly one counts line; --summary w/o --ledger errors
+    r = run("--ledger", "--summary");
+    assert.equal(r.status, 0, `H9: --ledger --summary exit 0\n${r.stderr}`);
+    const lines = r.stdout.split("\n").filter((l) => l.length > 0);
+    assert.equal(lines.length, 1, `H9: --summary exactly one line, got ${lines.length}: ${JSON.stringify(r.stdout)}`);
+    assert.match(lines[0], /^ledger: \d+ entries shown/, "H9: summary line format");
+    r = run("--summary");
+    assert.notEqual(r.status, 0, `H9: --summary without --ledger must fail, got ${r.status}`);
+
+    console.log("PASS H6-H9: batch / dupes / hint / summary");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 }
 

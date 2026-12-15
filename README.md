@@ -2,10 +2,9 @@
 
 Statistical acceptance gate for the persistent, self-evolving artifacts of the
 omp coding agent: memory skills, `AGENTS.md`, and extensions. It implements
-SAGE — *A Statistical Acceptance Gate for Self-Evolving Agents*
-([arXiv:2609.36043](https://arxiv.org/abs/2609.36043),
-[PDF](https://arxiv.org/pdf/2609.36043)) — so an edit that rewrites a durable
-artifact is accepted only on paired evidence, never on "average feels better".
+SAGE — *A Statistical Acceptance Gate for Self-Evolving Agents* (cited in
+[Paper](#paper)) — so an edit that rewrites a durable artifact is accepted
+only on paired evidence, never on "average feels better".
 Local only: a stdlib Python CLI plus a Node-builtins extension. No cloud calls,
 no model server.
 
@@ -105,8 +104,53 @@ before editing artifacts:
 ```
 ## Sage acceptance gate (self-evolving artifacts)
 
-Edits to persistent self-evolving artifacts (memory skills/MEMORY.md under ~/.omp/agent/memories, AGENTS.md, ~/.omp/agent/extensions/*.ts) must pass an acceptance gate: count paired evidence on comparable recent task items — w = fixed by the edit, l = broken by the edit, nS = items the current artifact already handles — then run `python3 ~/.omp/tools/sage-gate/sage_gate.py --wins W --losses L --solved N --target <abs-path>`. Only commit on ACCEPT (enforced by the sage-gate extension; ABSTAIN = keep the current artifact, gather more evidence later). Method: SAGE, arXiv 2609.36043 — never accept an edit on "average feels better"; a regression costs as much as a fix buys and no-evidence always abstains.
+Edits to persistent self-evolving artifacts (memory skills/MEMORY.md under ~/.omp/agent/memories, AGENTS.md, ~/.omp/agent/extensions/*.ts) must pass an acceptance gate: record paired evidence on comparable recent task items as real task outcomes with `python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger-add --item <desc> --incumbent handled|missed --candidate handled|missed`, then count and decide with `--from-ledger --target <abs-path>` (w = fixed by the edit, l = broken by the edit, nS = items the current artifact already handles; defaults need >=5 wins with 0 losses — see `--explain` for the full guide). Only commit on ACCEPT (enforced by the sage-gate extension; ABSTAIN = keep the current artifact, gather more evidence later). `ask_kev` (system-1) may pre-classify items but is advisory — record only classifications you verify. Method: SAGE, arXiv 2609.36043 — never accept an edit on "average feels better"; a regression costs as much as a fix buys and no-evidence always abstains.
 ```
+
+### Evidence ledger
+
+Manual counting from memory never reaches the bar. The ledger gives the
+paired counts a concrete source: record real task outcomes as they
+complete, then let the CLI count and decide.
+
+```bash
+# 1. record an outcome (as tasks complete)
+python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger-add \
+  --item "fix flaky parser test" --incumbent missed --candidate handled
+
+# 1b. or batch several items in one call
+python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger-add --entries '[{"item":"a","incumbent":"missed","candidate":"handled"},{"item":"b","incumbent":"handled"}]'
+
+# 2. inspect accumulated evidence
+python3 ~/.omp/tools/sage-gate/sage_gate.py --ledger [--window 50]
+
+# 3. count + decide for the artifact you want to edit
+python3 ~/.omp/tools/sage-gate/sage_gate.py --from-ledger --target <abs-path>
+```
+
+Counting rule: `w` = entries with `incumbent=missed` and `candidate=handled`
+(the edit fixes what the incumbent got wrong); `l` = `incumbent=handled` and
+`candidate=missed` (the edit breaks what the incumbent handled); `nS` =
+`incumbent=handled`. `candidate=untested` counts toward neither `w` nor `l`.
+Entries tagged `--artifact <abs>` are scoped to that artifact when passed to
+`--from-ledger --artifact`; untagged entries always count. The ledger lives
+at `~/.omp/tools/sage-gate/ledger.jsonl` (override: `SAGE_GATE_LEDGER`).
+
+Re-adding an exact item string already in the ledger prints a
+`warn: duplicate item` line (exact-match only). `--ledger --summary` prints
+only the counts line (`nS/w/l/dupes`). An ABSTAIN verdict prints a `hint:`
+line telling how many wins remain to reach the gate.
+
+At defaults (λ=1, α=0.05, τ=0.1) ACCEPT needs **≥5 wins with 0 losses**
+(p = 0.5^w < 0.05), so a single task can never clear the bar — expect
+ABSTAIN until the ledger accumulates. `--explain` prints this guide from the
+CLI. System-1 assist protocol: the `ask_kev` tool (Kev-4B, `/v1/systemone`)
+has low measured confidence on classification calls (~0.1–0.35), so it is
+triage and audit only, never the record source — batch up to 6 items per
+call (one yes/no question each), record only classifications you
+independently verify, escalate to the user when Kev's probability is near
+0.5 or disagrees with your verification, and optionally ask one audit
+question over the ledger before deciding. Not wired into the CLI.
 
 ## Environment variables
 
@@ -114,6 +158,7 @@ Edits to persistent self-evolving artifacts (memory skills/MEMORY.md under ~/.om
 | --- | --- | --- | --- |
 | `SAGE_GATE_OUT` | `~/.omp/tools/sage-gate/out` | CLI, extension | receipts directory |
 | `SAGE_GATE_DEBUG` | unset | extension | logs the `tool_call` input when a gated call yields no path candidates |
+| `SAGE_GATE_LEDGER` | `~/.omp/tools/sage-gate/ledger.jsonl` | CLI | paired-evidence ledger (JSONL) |
 
 ## Self-test
 
@@ -128,3 +173,17 @@ Needs `python3` on `PATH`. Fully offline — no model servers, no network.
 Wang et al., "SAGE: A Statistical Acceptance Gate for Self-Evolving Agents",
 arXiv:2609.36043 (2026).
 <https://arxiv.org/abs/2609.36043> · <https://arxiv.org/pdf/2609.36043>
+
+## Landscape
+
+Sibling work converging on paired-evidence acceptance for self-evolving
+artifacts. Several of their ideas are queued as ledger-quality refinements —
+future work, to revisit once the ledger holds labeled data:
+
+| Source | ID | Relevance |
+| --- | --- | --- |
+| D2ACCI | [arXiv:2608.17756](https://arxiv.org/abs/2608.17756) | paired-evidence acceptance for self-evolving artifacts |
+| EGE | [arXiv:2611.16378](https://arxiv.org/abs/2611.16378) | fresh confirmation probes (queued refinement) |
+| TRUST | [arXiv:2611.10787](https://arxiv.org/abs/2611.10787) | reuse-aware null inflation — audit items overlapping construction data (queued refinement) |
+| FGSE | [arXiv:2611.14326](https://arxiv.org/abs/2611.14326) | fresh confirmation probes (queued refinement) |
+| GovMem | [IEEE 11607557](https://ieeexplore.ieee.org/document/11607557) | dependency-aware support discounting — correlated/copied ledger items inflate McNemar counts (queued refinement) |
